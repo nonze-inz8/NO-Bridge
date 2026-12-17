@@ -1,0 +1,8 @@
+*.dll
+*.pdb
+*.zip
+release/
+bin/
+obj/
+.vs/
+.vscode/
