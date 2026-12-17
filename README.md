@@ -27,18 +27,18 @@ Universal compatibility layer (**Preloader Patcher + Runtime Harmony Bridge**) t
 
 ## 📥 Installation
 
-### Option 1: Full Bundle (`NO-Bridge_v2.2.1_FullBundle.zip`) — Recommended
-Includes **BepInEx 5.4.23.6 (Doorstop v4 for Unity 6)**, **Blueprinter 2.2.0**, and **NO-Bridge v2.2.1**.
-1. Download `NO-Bridge_v2.2.1_FullBundle.zip` from [Releases](https://github.com/nonze-inz8/NO-Bridge/releases/latest).
+### Option 1: Full Bundle (`NO-Bridge_v2.2.3_FullBundle.zip`) — Recommended
+Includes **BepInEx 5.4.23.6 (Doorstop v4 for Unity 6)**, **Blueprinter 2.2.0**, and **NO-Bridge v2.2.3**.
+1. Download `NO-Bridge_v2.2.3_FullBundle.zip` from [Releases](https://github.com/nonze-inz8/NO-Bridge/releases/latest).
 2. Extract its contents directly into your `Nuclear Option` game folder (where `NuclearOption.exe` is located), **overwriting when asked** (your existing mods inside `BepInEx/plugins/` will not be touched).
 3. Launch the game.
 
-### Option 2: DLLs Only (`NO-Bridge_v2.2.1_DLLsOnly.zip`)
+### Option 2: DLLs Only (`NO-Bridge_v2.2.3_DLLsOnly.zip`)
 For users who already installed **BepInEx 5.4.23.3+ (Doorstop v4)** and **Blueprinter 2.2.0** themselves.
 1. Make sure you have:
    - [BepInEx 5.4.23.6 (`win_x64`)](https://github.com/BepInEx/BepInEx/releases/latest) *(older Doorstop v3 / `18.4.1` packs cannot boot Unity 6)*
    - [Blueprinter 2.2.0+](https://github.com/nikkorap/NOBlueprinter-Releases/releases/tag/2.2.0)
-2. Download `NO-Bridge_v2.2.1_DLLsOnly.zip` from [Releases](https://github.com/nonze-inz8/NO-Bridge/releases/latest).
+2. Download `NO-Bridge_v2.2.3_DLLsOnly.zip` from [Releases](https://github.com/nonze-inz8/NO-Bridge/releases/latest).
 3. Copy `BepInEx\patchers\NO035CompatPatcher.dll` → `Nuclear Option\BepInEx\patchers\`
 4. Copy `BepInEx\plugins\NO035CompatBridge.dll` → `Nuclear Option\BepInEx\plugins\`
 

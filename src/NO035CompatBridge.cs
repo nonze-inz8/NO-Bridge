@@ -20,7 +20,7 @@ namespace NO035Compat
     public class CompatBridgePlugin : BaseUnityPlugin
     {
         public const string GUID = "nonze.no035compat";
-        public const string VERSION = "2.2.1";
+        public const string VERSION = "2.2.3";
 
         static class CompatLog
         {
@@ -112,6 +112,7 @@ namespace NO035Compat
         static readonly HashSet<int> fixedRenderTextures = new HashSet<int>();
         static readonly Regex RxStandardLoadoutWeapon = new Regex(@"^StandardLoadouts\[(\d+)\]\.loadout\.weapons\[(\d+)\]$", RegexOptions.Compiled);
         static readonly Regex RxLegacyLoadoutWeapon = new Regex(@"^loadouts\[(\d+)\]\.weapons\[(\d+)\]$", RegexOptions.Compiled);
+        static readonly Regex RxDefaultPlayerLoadoutWeapon = new Regex(@"^DefaultPlayerLoadout\.weapons\[(\d+)\]$", RegexOptions.Compiled);
 
         static Shader cachedUrpLit;
         static Shader cachedParticlesUnlit;
@@ -123,6 +124,20 @@ namespace NO035Compat
         static Dictionary<string, PhysicsMaterial> physMatMap;
         static Texture2D cachedClearTex;
         static bool vanillaAssetsHarvested;
+        static readonly HashSet<Shader> vanillaGlassShaders = new HashSet<Shader>();
+        static Material donorCanopyExtMat;
+        static Material donorCanopyIntMat;
+        static GameObject donorTacScreenUIPrefab;
+
+        // Cockpit & BootHandler field caches
+        static FieldInfo cockpitAircraftField;
+        static FieldInfo cockpitTacPrefabField;
+        static FieldInfo tsaRegisteredField;
+        static FieldInfo tsaSourceField;
+        static FieldInfo lsAircraftField;
+        static FieldInfo acCockpitRenderers;
+        static readonly HashSet<string> loggedDefaultLoadouts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static bool loggedBootAudioFallback;
 
         // Donor audio clips
         static AudioClip donorJetExtSpool;
@@ -223,6 +238,33 @@ namespace NO035Compat
             if (teEvalPower != null)
                 h.Patch(teEvalPower, prefix: new HarmonyMethod(typeof(CompatBridgePlugin), nameof(TurbineEngineFixCurvePrefix)));
 
+            lsAircraftField = AccessTools.Field(typeof(LoadoutSelector), "aircraft");
+            var lsLoadDefaults = AccessTools.Method(typeof(LoadoutSelector), "LoadDefaults");
+            if (lsLoadDefaults != null)
+                h.Patch(lsLoadDefaults, prefix: new HarmonyMethod(typeof(CompatBridgePlugin), nameof(LoadoutSelectorLoadDefaultsPrefix)));
+
+            var getRandStd = AccessTools.Method(typeof(AircraftParameters), "GetRandomStandardLoadout");
+            if (getRandStd != null)
+                h.Patch(getRandStd, prefix: new HarmonyMethod(typeof(CompatBridgePlugin), nameof(GetRandomStandardLoadoutPrefix)));
+
+            var initWm = AccessTools.Method(typeof(WeaponManager), "InitializeWeaponManager");
+            if (initWm != null)
+                h.Patch(initWm, prefix: new HarmonyMethod(typeof(CompatBridgePlugin), nameof(InitializeWeaponManagerPrefix)));
+
+            cockpitAircraftField = AccessTools.Field(typeof(Cockpit), "aircraft");
+            cockpitTacPrefabField = AccessTools.Field(typeof(Cockpit), "tacScreenUIPrefab");
+            acCockpitRenderers = AccessTools.Field(typeof(Aircraft), "cockpitRenderers");
+            tsaRegisteredField = AccessTools.Field(typeof(TacScreenAudioSource), "registeredAudioSource");
+            tsaSourceField = AccessTools.Field(typeof(TacScreenAudioSource), "source");
+
+            var cockpitInit = AccessTools.Method(typeof(Cockpit), "Cockpit_OnAircraftInitialize");
+            if (cockpitInit != null)
+                h.Patch(cockpitInit, prefix: new HarmonyMethod(typeof(CompatBridgePlugin), nameof(CockpitInitPrefix)));
+
+            var bootStart = AccessTools.Method(typeof(BootHandler), "Start");
+            if (bootStart != null)
+                h.Patch(bootStart, prefix: new HarmonyMethod(typeof(CompatBridgePlugin), nameof(BootHandlerStartPrefix)));
+
             // Runtime NRE guards for legacy 0.34 / Blueprinter aircraft prefabs on Unity 6 (0.35)
             var nreFin = new HarmonyMethod(typeof(CompatBridgePlugin), nameof(SwallowNre));
             TryPatchFinalizer(h, typeof(Aircraft), "UpdateAudio", nreFin);
@@ -298,7 +340,7 @@ namespace NO035Compat
             RenderPipelineManager.beginContextRendering += OnBeginContextRendering;
             RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
 
-            Log.LogInfo("NO 0.35 Compat Bridge 2.2.1 active (0.34<->0.35 Complete Compat + Engine/Missile Audio + NO035Compat.log)");
+            Log.LogInfo("NO 0.35 Compat Bridge 2.2.3 active (0.34<->0.35 Complete Compat + Clean Modded Glass + Loadouts + BootScreen + NO035Compat.log)");
             CompatLog.Info("Core Harmony patches installed.");
         }
 
@@ -457,17 +499,40 @@ namespace NO035Compat
 
         // --- 2. Aircraft Canopy & Broken Shader Fix ---
 
+        static bool IsVanillaAircraftName(string name)
+        {
+            return ContainsAny(name ?? "",
+                "CI-22", "Cricket", "T/A-30", "Compass", "SAH-46", "Chicane",
+                "FS-12", "Revoker", "FS-20", "Vortex", "KR-67", "Ifrit",
+                "A-19", "Brawler", "VL-49", "Tarantula", "EW-25", "Medusa",
+                "SFB-81", "Darkreach", "UH-90", "Ibis",
+                "COIN", "Trainer", "AttackHelo", "Multirole1", "Fighter1",
+                "UtilityHelo", "QuadTiltrotor", "EW1", "Bomber", "SmallFighter", "CAS1");
+        }
+
         static void AircraftAwakePostfix(Aircraft __instance)
         {
             if (__instance == null) return;
             try
             {
+                EnsureDonorAudioHarvested();
                 var renderers = __instance.GetComponentsInChildren<Renderer>(true);
                 if (renderers == null) return;
 
                 if (cachedUrpLit == null)
                     cachedUrpLit = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
                 if (cachedUrpLit == null) return;
+
+                bool isVanilla = IsVanillaAircraftName(__instance.name) ||
+                                 (__instance.definition != null && IsVanillaAircraftName(__instance.definition.unitName));
+
+                HashSet<Renderer> cockpitRenSet = null;
+                if (!isVanilla && acCockpitRenderers != null)
+                {
+                    var cRens = acCockpitRenderers.GetValue(__instance) as Renderer[];
+                    if (cRens != null && cRens.Length > 0)
+                        cockpitRenSet = new HashSet<Renderer>(cRens);
+                }
 
                 int fixedCount = 0;
                 for (int r = 0; r < renderers.Length; r++)
@@ -477,6 +542,7 @@ namespace NO035Compat
                     var mats = ren.sharedMaterials;
                     if (mats == null) continue;
 
+                    bool matsModified = false;
                     for (int m = 0; m < mats.Length; m++)
                     {
                         var mat = mats[m];
@@ -493,7 +559,56 @@ namespace NO035Compat
                                             ContainsAny(shName, "canopy", "glass", "windshield", "windscreen", "visor", "plexiglass", "acrylic", "hudglass");
                         bool isGlass = !isOpaqueMat && hasGlassName && (isBroken || mat.renderQueue >= 2500 || ContainsAny(shName, "canopy", "glass"));
 
-                        if (isBroken || (isGlass && mat.shader != cachedUrpLit))
+                        if (isVanilla && isGlass)
+                            continue;
+
+                        if (!isVanilla && isGlass)
+                        {
+                            bool isInteriorGlass = (cockpitRenSet != null && cockpitRenSet.Contains(ren)) ||
+                                                   ContainsAny(matName, "_int", "interior", "inside", "hudglass") ||
+                                                   ContainsAny(ren.name ?? "", "_int", "interior", "cockpit");
+
+                            var inst = new Material(cachedUrpLit);
+                            inst.name = matName + "_NO035Glass";
+                            inst.SetFloat("_Surface", 1f);
+                            inst.SetFloat("_Blend", 0f);
+                            inst.SetFloat("_SrcBlend", (float)BlendMode.SrcAlpha);
+                            inst.SetFloat("_DstBlend", (float)BlendMode.OneMinusSrcAlpha);
+                            inst.SetFloat("_ZWrite", 0f);
+                            inst.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+                            inst.renderQueue = 3000;
+                            inst.SetTexture("_BaseMap", Texture2D.whiteTexture);
+
+                            if (isInteriorGlass)
+                            {
+                                var c = new Color(0.80f, 0.90f, 1.0f, 0.04f);
+                                inst.SetColor("_BaseColor", c);
+                                inst.SetFloat("_Smoothness", 0.25f);
+                                inst.SetFloat("_Metallic", 0f);
+                                inst.SetFloat("_EnvironmentReflections", 0f);
+                                inst.SetFloat("_SpecularHighlights", 0f);
+                                inst.EnableKeyword("_SPECULARHIGHLIGHTS_OFF");
+                                inst.EnableKeyword("_ENVIRONMENTREFLECTIONS_OFF");
+                            }
+                            else
+                            {
+                                var c = new Color(0.32f, 0.44f, 0.54f, 0.30f);
+                                inst.SetColor("_BaseColor", c);
+                                inst.SetFloat("_Smoothness", 0.88f);
+                                inst.SetFloat("_Metallic", 0.08f);
+                                inst.SetFloat("_EnvironmentReflections", 1f);
+                                inst.SetFloat("_SpecularHighlights", 1f);
+                                inst.DisableKeyword("_SPECULARHIGHLIGHTS_OFF");
+                                inst.DisableKeyword("_ENVIRONMENTREFLECTIONS_OFF");
+                            }
+
+                            mats[m] = inst;
+                            matsModified = true;
+                            fixedCount++;
+                            continue;
+                        }
+
+                        if (isBroken)
                         {
                             Texture tex = null;
                             if (mat.HasProperty("_BaseMap")) tex = mat.GetTexture("_BaseMap");
@@ -504,61 +619,16 @@ namespace NO035Compat
                             else if (mat.HasProperty("_Color")) col = mat.GetColor("_Color");
 
                             mat.shader = cachedUrpLit;
-                            if (isGlass)
-                            {
-                                mat.SetFloat("_Surface", 1f);
-                                mat.SetFloat("_Blend", 0f);
-                                mat.SetFloat("_SrcBlend", (float)BlendMode.SrcAlpha);
-                                mat.SetFloat("_DstBlend", (float)BlendMode.OneMinusSrcAlpha);
-                                mat.SetFloat("_ZWrite", 0f);
-                                mat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
-                                mat.renderQueue = 3000;
-                            }
-                            else
-                            {
-                                if (tex != null && mat.HasProperty("_BaseMap"))
-                                    mat.SetTexture("_BaseMap", tex);
-                                if (mat.HasProperty("_BaseColor"))
-                                    mat.SetColor("_BaseColor", col);
-                            }
+                            if (tex != null && mat.HasProperty("_BaseMap"))
+                                mat.SetTexture("_BaseMap", tex);
+                            if (mat.HasProperty("_BaseColor"))
+                                mat.SetColor("_BaseColor", col);
                             fixedCount++;
                         }
-
-                        if (isGlass)
-                        {
-                            mat.SetFloat("_Surface", 1f);
-                            mat.SetFloat("_Blend", 0f);
-                            mat.SetFloat("_SrcBlend", (float)BlendMode.SrcAlpha);
-                            mat.SetFloat("_DstBlend", (float)BlendMode.OneMinusSrcAlpha);
-                            mat.SetFloat("_ZWrite", 0f);
-                            mat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
-                            mat.renderQueue = 3000;
-
-                            var clearTint = new Color(0.85f, 0.93f, 1.0f, 0.03f);
-                            if (mat.HasProperty("_BaseColor"))
-                                mat.SetColor("_BaseColor", clearTint);
-                            if (mat.HasProperty("_Color"))
-                                mat.SetColor("_Color", clearTint);
-                            if (mat.HasProperty("_Smoothness"))
-                                mat.SetFloat("_Smoothness", 0.15f);
-                            if (mat.HasProperty("_Metallic"))
-                                mat.SetFloat("_Metallic", 0f);
-                            if (mat.HasProperty("_EnvironmentReflections"))
-                                mat.SetFloat("_EnvironmentReflections", 0f);
-                            if (mat.HasProperty("_SpecularHighlights"))
-                                mat.SetFloat("_SpecularHighlights", 0f);
-                            if (mat.HasProperty("_Opacity"))
-                                mat.SetFloat("_Opacity", 0.03f);
-                            if (mat.HasProperty("_Alpha"))
-                                mat.SetFloat("_Alpha", 0.03f);
-                            mat.EnableKeyword("_SPECULARHIGHLIGHTS_OFF");
-                            mat.EnableKeyword("_ENVIRONMENTREFLECTIONS_OFF");
-                            if (mat.HasProperty("_DetailMap") && mat.GetTexture("_DetailMap") == null)
-                                mat.SetTexture("_DetailMap", GetClearTexture());
-                            if (mat.HasProperty("_BaseMap") && mat.GetTexture("_BaseMap") == null)
-                                mat.SetTexture("_BaseMap", GetClearTexture());
-                        }
                     }
+
+                    if (matsModified)
+                        ren.sharedMaterials = mats;
                 }
                 if (fixedCount > 0)
                 {
@@ -821,13 +891,49 @@ namespace NO035Compat
                             clipMap[c.name] = c;
                     }
                     var rens = go.GetComponentsInChildren<Renderer>(true);
+                    bool isVanillaAircraft = IsVanillaAircraftName(def.unitName);
                     for (int k = 0; k < rens.Length; k++)
                     {
                         var mats = rens[k] != null ? rens[k].sharedMaterials : null;
                         if (mats == null) continue;
                         for (int m = 0; m < mats.Length; m++)
-                            if (mats[m] != null && !string.IsNullOrEmpty(mats[m].name) && !matMap.ContainsKey(mats[m].name))
-                                matMap[mats[m].name] = mats[m];
+                        {
+                            var mat = mats[m];
+                            if (mat == null) continue;
+                            if (!string.IsNullOrEmpty(mat.name) && !matMap.ContainsKey(mat.name))
+                                matMap[mat.name] = mat;
+
+                            if (isVanillaAircraft)
+                            {
+                                string mName = mat.name ?? "";
+                                bool isOpaque = ContainsAny(mName, "frame", "metal", "fuselage", "hull", "body", "wing", "panel", "skin", "paint", "livery", "cockpit_int");
+                                if (!isOpaque && ContainsAny(mName, "canopy", "glass"))
+                                {
+                                    var sh = mat.shader;
+                                    if (sh != null && sh.isSupported &&
+                                        sh.name != "Hidden/InternalErrorShader" &&
+                                        sh.name.IndexOf("Error", StringComparison.OrdinalIgnoreCase) < 0)
+                                    {
+                                        vanillaGlassShaders.Add(sh);
+                                        if (ContainsAny(mName, "_int", "interior"))
+                                        {
+                                            if (donorCanopyIntMat == null) donorCanopyIntMat = mat;
+                                        }
+                                        else
+                                        {
+                                            if (donorCanopyExtMat == null) donorCanopyExtMat = mat;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (isVanillaAircraft && donorTacScreenUIPrefab == null && cockpitTacPrefabField != null)
+                    {
+                        var ck = go.GetComponentInChildren<Cockpit>(true);
+                        if (ck != null)
+                            donorTacScreenUIPrefab = cockpitTacPrefabField.GetValue(ck) as GameObject;
                     }
                 }
 
@@ -1113,7 +1219,9 @@ namespace NO035Compat
                     matMap.TryGetValue(name, out var mFound);
                     found = mFound;
                     if (found == null && ContainsAny(name, "canopy"))
-                        found = FindFirstMatching(cachedMaterials, "canopy_int", "canopy");
+                        found = ContainsAny(name, "_int", "interior")
+                            ? (donorCanopyIntMat ?? donorCanopyExtMat ?? FindFirstMatching(cachedMaterials, "canopy_int", "canopy"))
+                            : (donorCanopyExtMat ?? donorCanopyIntMat ?? FindFirstMatching(cachedMaterials, "canopy", "canopy_int"));
                     else if (found == null && ContainsAny(name, "engineglow", "afterburner"))
                         found = FindFirstMatching(cachedMaterials, "engineglow", "afterburner", "jetflame");
                 }
@@ -1261,6 +1369,17 @@ namespace NO035Compat
                     __result = true;
                     return false;
                 }
+
+                var mDef = RxDefaultPlayerLoadoutWeapon.Match(memberPath);
+                if (mDef.Success)
+                {
+                    int idx = int.Parse(mDef.Groups[1].Value);
+                    if (par.DefaultPlayerLoadout == null)
+                        par.DefaultPlayerLoadout = new Loadout();
+                    SetLoadoutWeapon(par.DefaultPlayerLoadout, idx, wm);
+                    __result = true;
+                    return false;
+                }
             }
             return true;
         }
@@ -1352,40 +1471,296 @@ namespace NO035Compat
                 {
                     var par = def != null ? def.aircraftParameters : null;
                     if (par == null) continue;
-
-                    if (par.StandardLoadouts != null)
-                    {
-                        foreach (var sl in par.StandardLoadouts)
-                            if (sl != null) SyncLoadout(sl.loadout);
-                    }
-
-                    var legacyList = loadoutsField != null ? loadoutsField.GetValue(par) as List<Loadout> : null;
-                    if (legacyList != null)
-                    {
-                        foreach (var lo in legacyList) SyncLoadout(lo);
-                    }
-
-                    if (par.DefaultPlayerLoadout == null ||
-                        ((par.DefaultPlayerLoadout.mounts == null || par.DefaultPlayerLoadout.mounts.Count == 0) &&
-                         par.StandardLoadouts != null && par.StandardLoadouts.Length > 0 &&
-                         par.StandardLoadouts[0]?.loadout?.mounts != null && par.StandardLoadouts[0].loadout.mounts.Count > 0))
-                    {
-                        if (par.StandardLoadouts != null && par.StandardLoadouts.Length > 0 && par.StandardLoadouts[0]?.loadout != null)
-                            par.DefaultPlayerLoadout = par.StandardLoadouts[0].loadout;
-                        else if (legacyList != null && legacyList.Count > 0 && legacyList[0] != null)
-                            par.DefaultPlayerLoadout = legacyList[0];
-                        else if (par.DefaultPlayerLoadout == null)
-                            par.DefaultPlayerLoadout = new Loadout();
-                    }
-                    else
-                    {
-                        SyncLoadout(par.DefaultPlayerLoadout);
-                    }
+                    var wm = def.unitPrefab != null ? def.unitPrefab.GetComponent<WeaponManager>() : null;
+                    EnsureAircraftLoadouts(par, wm);
                 }
             }
             catch (Exception e)
             {
                 Log?.LogWarning("AfterLoadPostfix error: " + e.Message);
+            }
+        }
+
+        static bool HasAnyWeapon(Loadout lo)
+        {
+            if (lo == null) return false;
+            var mounts = lo.mounts;
+            if (mounts == null || mounts.Count == 0) return false;
+            for (int i = 0; i < mounts.Count; i++)
+            {
+                if (mounts[i].WeaponMount != null)
+                    return true;
+            }
+            return false;
+        }
+
+        static Loadout BuildDefaultLoadoutFromHardpoints(WeaponManager wm)
+        {
+            if (wm == null || wm.hardpointSets == null || wm.hardpointSets.Length == 0)
+                return null;
+
+            var mounts = new List<Loadout.Mount>(wm.hardpointSets.Length);
+            var wms = new List<WeaponMount>(wm.hardpointSets.Length);
+            bool anyAdded = false;
+
+            for (int i = 0; i < wm.hardpointSets.Length; i++)
+            {
+                var hs = wm.hardpointSets[i];
+                WeaponMount chosen = null;
+
+                if (hs != null && hs.weaponOptions != null && hs.weaponOptions.Count > 0)
+                {
+                    var valid = new List<WeaponMount>();
+                    for (int j = 0; j < hs.weaponOptions.Count; j++)
+                    {
+                        if (hs.weaponOptions[j] != null)
+                            valid.Add(hs.weaponOptions[j]);
+                    }
+
+                    if (valid.Count == 1 || ContainsAny(hs.name ?? "",
+                        "cannon", "gun", "rotary", "gsh", "m61", "vulcan",
+                        "20mm", "27mm", "30mm", "23mm", "12.7mm",
+                        "hook", "jammer", "jamming", "turret", "internal"))
+                    {
+                        if (valid.Count > 0) chosen = valid[0];
+                    }
+                    else if (valid.Count > 0)
+                    {
+                        for (int j = 0; j < valid.Count; j++)
+                        {
+                            var opt = valid[j];
+                            string optName = opt.name ?? "";
+                            string wName = opt.info != null ? (opt.info.weaponName ?? "") : "";
+                            if (!ContainsAny(optName, "nuke", "nuclear", "kt", "mt", "b61", "gpm", "thermo", "fusion", "empty") &&
+                                !ContainsAny(wName, "nuke", "nuclear", "kt", "mt", "b61", "gpm", "thermo", "fusion", "empty"))
+                            {
+                                chosen = opt;
+                                break;
+                            }
+                        }
+                        if (chosen == null) chosen = valid[0];
+                    }
+                }
+
+                if (chosen != null)
+                {
+                    mounts.Add(new Loadout.Mount(chosen));
+                    wms.Add(chosen);
+                    anyAdded = true;
+                }
+                else
+                {
+                    mounts.Add(Loadout.Mount.Empty);
+                    wms.Add(null);
+                }
+            }
+
+            if (!anyAdded) return null;
+
+            var lo = new Loadout();
+            if (runtimeMountsField != null) runtimeMountsField.SetValue(lo, mounts);
+            if (weaponsField != null) weaponsField.SetValue(lo, wms);
+            return lo;
+        }
+
+        static void EnsureAircraftLoadouts(AircraftParameters par, WeaponManager wm)
+        {
+            if (par == null) return;
+
+            if (par.StandardLoadouts != null)
+            {
+                foreach (var sl in par.StandardLoadouts)
+                    if (sl != null) SyncLoadout(sl.loadout);
+            }
+
+            var legacyList = loadoutsField != null ? loadoutsField.GetValue(par) as List<Loadout> : null;
+            if (legacyList != null)
+            {
+                foreach (var lo in legacyList) SyncLoadout(lo);
+            }
+
+            if (par.DefaultPlayerLoadout != null)
+                SyncLoadout(par.DefaultPlayerLoadout);
+
+            if (!HasAnyWeapon(par.DefaultPlayerLoadout))
+            {
+                Loadout fallback = null;
+                if (par.StandardLoadouts != null)
+                {
+                    for (int i = 0; i < par.StandardLoadouts.Length; i++)
+                    {
+                        var sl = par.StandardLoadouts[i];
+                        if (sl != null && !sl.disabled && HasAnyWeapon(sl.loadout))
+                        {
+                            fallback = sl.loadout.Clone();
+                            break;
+                        }
+                    }
+                }
+                if (fallback == null && legacyList != null)
+                {
+                    for (int i = 0; i < legacyList.Count; i++)
+                    {
+                        if (HasAnyWeapon(legacyList[i]))
+                        {
+                            fallback = legacyList[i].Clone();
+                            break;
+                        }
+                    }
+                }
+                if (fallback == null && wm != null)
+                {
+                    fallback = BuildDefaultLoadoutFromHardpoints(wm);
+                    if (fallback != null)
+                    {
+                        string key = par.name ?? "unknown";
+                        if (loggedDefaultLoadouts.Add(key))
+                            CompatLog.Info($"Generated default loadout for '{key}' ({fallback.mounts.Count} hardpoints)");
+
+                        if (par.StandardLoadouts == null || par.StandardLoadouts.Length == 0)
+                        {
+                            par.StandardLoadouts = new StandardLoadout[]
+                            {
+                                new StandardLoadout { Name = "Standard", FuelRatio = 1f, loadout = fallback.Clone() }
+                            };
+                        }
+                        else
+                        {
+                            bool anyStdHasWeapon = false;
+                            for (int i = 0; i < par.StandardLoadouts.Length; i++)
+                            {
+                                if (par.StandardLoadouts[i] != null && HasAnyWeapon(par.StandardLoadouts[i].loadout))
+                                {
+                                    anyStdHasWeapon = true;
+                                    break;
+                                }
+                            }
+                            if (!anyStdHasWeapon)
+                            {
+                                if (par.StandardLoadouts[0] == null)
+                                    par.StandardLoadouts[0] = new StandardLoadout { Name = "Standard", FuelRatio = 1f };
+                                par.StandardLoadouts[0].loadout = fallback.Clone();
+                            }
+                        }
+                    }
+                }
+
+                if (fallback != null)
+                    par.DefaultPlayerLoadout = fallback;
+                else if (par.DefaultPlayerLoadout == null)
+                    par.DefaultPlayerLoadout = new Loadout();
+            }
+        }
+
+        static void LoadoutSelectorLoadDefaultsPrefix(LoadoutSelector __instance)
+        {
+            if (__instance == null || lsAircraftField == null) return;
+            try
+            {
+                var ac = lsAircraftField.GetValue(__instance) as Aircraft;
+                if (ac != null && ac.definition != null)
+                    EnsureAircraftLoadouts(ac.definition.aircraftParameters, ac.weaponManager ?? ac.GetComponent<WeaponManager>());
+            }
+            catch (Exception e)
+            {
+                Log?.LogWarning($"LoadoutSelectorLoadDefaultsPrefix error: {e.Message}");
+            }
+        }
+
+        static void GetRandomStandardLoadoutPrefix(AircraftParameters __instance, AircraftDefinition definition)
+        {
+            if (__instance == null) return;
+            try
+            {
+                var wm = definition != null && definition.unitPrefab != null
+                    ? definition.unitPrefab.GetComponent<WeaponManager>()
+                    : null;
+                EnsureAircraftLoadouts(__instance, wm);
+            }
+            catch (Exception e)
+            {
+                Log?.LogWarning($"GetRandomStandardLoadoutPrefix error: {e.Message}");
+            }
+        }
+
+        static void InitializeWeaponManagerPrefix(WeaponManager __instance)
+        {
+            if (__instance == null) return;
+            try
+            {
+                var ac = __instance.GetComponentInParent<Aircraft>();
+                if (ac != null && ac.definition != null)
+                    EnsureAircraftLoadouts(ac.definition.aircraftParameters, __instance);
+            }
+            catch (Exception e)
+            {
+                Log?.LogWarning($"InitializeWeaponManagerPrefix error: {e.Message}");
+            }
+        }
+
+        static void EnsureLocalTacScreenAudioSource(Component host)
+        {
+            if (host == null || tsaRegisteredField == null || tsaSourceField == null) return;
+            var current = tsaRegisteredField.GetValue(null) as TacScreenAudioSource;
+            if (current != null && (tsaSourceField.GetValue(current) as AudioSource) != null)
+                return;
+
+            var ac = host.GetComponentInParent<Aircraft>();
+            var tsa = ac != null ? ac.GetComponentInChildren<TacScreenAudioSource>(true) : host.GetComponent<TacScreenAudioSource>();
+            if (tsa == null)
+                tsa = host.gameObject.AddComponent<TacScreenAudioSource>();
+
+            var src = tsaSourceField.GetValue(tsa) as AudioSource;
+            if (src == null)
+                src = tsa.GetComponent<AudioSource>() ?? tsa.gameObject.AddComponent<AudioSource>();
+
+            src.spatialBlend = 0f;
+            src.playOnAwake = false;
+            src.loop = false;
+            if (donorMixerGroup != null && src.outputAudioMixerGroup == null)
+                src.outputAudioMixerGroup = donorMixerGroup;
+
+            tsaSourceField.SetValue(tsa, src);
+            tsaRegisteredField.SetValue(null, tsa);
+
+            if (!loggedBootAudioFallback)
+            {
+                loggedBootAudioFallback = true;
+                CompatLog.Info("Provided fallback TacScreenAudioSource for cockpit BootHandler");
+            }
+        }
+
+        static void CockpitInitPrefix(Cockpit __instance)
+        {
+            if (__instance == null) return;
+            try
+            {
+                if (CombatHUD.i == null || CombatHUD.i.aircraft == null || cockpitAircraftField == null) return;
+                if (!ReferenceEquals(CombatHUD.i.aircraft, cockpitAircraftField.GetValue(__instance))) return;
+
+                EnsureDonorAudioHarvested();
+                EnsureLocalTacScreenAudioSource(__instance);
+
+                if (cockpitTacPrefabField != null && cockpitTacPrefabField.GetValue(__instance) == null && donorTacScreenUIPrefab != null)
+                    cockpitTacPrefabField.SetValue(__instance, donorTacScreenUIPrefab);
+            }
+            catch (Exception e)
+            {
+                Log?.LogWarning($"CockpitInitPrefix error: {e.Message}");
+            }
+        }
+
+        static void BootHandlerStartPrefix(BootHandler __instance)
+        {
+            if (__instance == null) return;
+            try
+            {
+                EnsureDonorAudioHarvested();
+                EnsureLocalTacScreenAudioSource(__instance);
+            }
+            catch (Exception e)
+            {
+                Log?.LogWarning($"BootHandlerStartPrefix error: {e.Message}");
             }
         }
 
