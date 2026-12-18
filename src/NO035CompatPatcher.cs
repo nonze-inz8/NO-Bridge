@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using HarmonyLib;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using Mono.Cecil.Rocks;
 
 namespace NO035Compat
 {
@@ -58,12 +60,101 @@ namespace NO035Compat
         public static void Patch(AssemblyDefinition assembly)
         {
             var mod = assembly.MainModule;
+            var preExisting = new HashSet<MethodDefinition>();
+            foreach (var t in mod.GetAllTypes())
+                foreach (var m in t.Methods)
+                    preExisting.Add(m);
+
             if (assembly.Name.Name == "UnityEngine.PhysicsModule")
-            {
                 PatchPhysicsModule(mod);
-                return;
+            else
+                PatchAssemblyCSharp(mod);
+
+            TagCollidingShims(mod, preExisting);
+        }
+
+        static void TagCollidingShims(ModuleDefinition mod, HashSet<MethodDefinition> preExisting)
+        {
+            var obsCtor = mod.ImportReference(typeof(ObsoleteAttribute).GetConstructor(new[] { typeof(string) }));
+            if (obsCtor == null) return;
+
+            foreach (var t in mod.GetAllTypes())
+            {
+                HashSet<string> existingNames = null;
+                foreach (var m in t.Methods)
+                {
+                    if (!preExisting.Contains(m)) continue;
+                    if (existingNames == null) existingNames = new HashSet<string>(StringComparer.Ordinal);
+                    existingNames.Add(m.Name);
+                }
+                if (existingNames == null) continue;
+
+                foreach (var m in t.Methods)
+                {
+                    if (preExisting.Contains(m) || !existingNames.Contains(m.Name)) continue;
+                    var attr = new CustomAttribute(obsCtor);
+                    attr.ConstructorArguments.Add(new CustomAttributeArgument(mod.TypeSystem.String, "NO035CompatShim"));
+                    m.CustomAttributes.Add(attr);
+                }
             }
-            PatchAssemblyCSharp(mod);
+        }
+
+        static bool finishPatched;
+        public static void Finish()
+        {
+            if (finishPatched) return;
+            finishPatched = true;
+            try
+            {
+                var h = new Harmony("nonze.no035compat.patcher");
+                var pfx = new HarmonyMethod(typeof(Patcher), nameof(AccessToolsMethodPrefix));
+                var m1 = typeof(AccessTools).GetMethod("Method", new[] { typeof(Type), typeof(string), typeof(Type[]), typeof(Type[]) });
+                var m2 = typeof(AccessTools).GetMethod("DeclaredMethod", new[] { typeof(Type), typeof(string), typeof(Type[]), typeof(Type[]) });
+                if (m1 != null) h.Patch(m1, prefix: pfx);
+                if (m2 != null) h.Patch(m2, prefix: pfx);
+            }
+            catch { }
+        }
+
+        static bool AccessToolsMethodPrefix(Type type, string name, Type[] parameters, Type[] generics, ref System.Reflection.MethodInfo __result)
+        {
+            if (type == null || string.IsNullOrEmpty(name) || parameters != null) return true;
+            try
+            {
+                const System.Reflection.BindingFlags allFlags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+                var candidates = new List<System.Reflection.MethodInfo>();
+                for (Type cur = type; cur != null; cur = cur.BaseType)
+                {
+                    foreach (var m in cur.GetMethods(allFlags))
+                    {
+                        if (m.Name == name) candidates.Add(m);
+                    }
+                    if (candidates.Count > 0) break;
+                }
+                if (candidates.Count <= 1) return true;
+
+                bool hasShim = false;
+                var nonShims = new List<System.Reflection.MethodInfo>(candidates.Count);
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    var m = candidates[i];
+                    var obs = System.Reflection.CustomAttributeExtensions.GetCustomAttribute<ObsoleteAttribute>(m, false);
+                    if (obs != null && obs.Message == "NO035CompatShim")
+                        hasShim = true;
+                    else
+                        nonShims.Add(m);
+                }
+                if (hasShim && nonShims.Count == 1)
+                {
+                    var chosen = nonShims[0];
+                    if (generics != null && chosen.IsGenericMethodDefinition)
+                        chosen = chosen.MakeGenericMethod(generics);
+                    __result = chosen;
+                    return false;
+                }
+            }
+            catch { }
+            return true;
         }
 
         static void PatchPhysicsModule(ModuleDefinition mod)

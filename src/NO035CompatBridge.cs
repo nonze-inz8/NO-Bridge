@@ -20,7 +20,7 @@ namespace NO035Compat
     public class CompatBridgePlugin : BaseUnityPlugin
     {
         public const string GUID = "nonze.no035compat";
-        public const string VERSION = "2.2.3";
+        public const string VERSION = "2.2.4";
 
         static class CompatLog
         {
@@ -340,7 +340,7 @@ namespace NO035Compat
             RenderPipelineManager.beginContextRendering += OnBeginContextRendering;
             RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
 
-            Log.LogInfo("NO 0.35 Compat Bridge 2.2.3 active (0.34<->0.35 Complete Compat + Clean Modded Glass + Loadouts + BootScreen + NO035Compat.log)");
+            Log.LogInfo("NO 0.35 Compat Bridge 2.2.4 active (0.34<->0.35 Complete Compat + Clean Modded Glass + Loadouts + BootScreen + NO035Compat.log)");
             CompatLog.Info("Core Harmony patches installed.");
         }
 
@@ -499,15 +499,26 @@ namespace NO035Compat
 
         // --- 2. Aircraft Canopy & Broken Shader Fix ---
 
+        static readonly HashSet<string> VanillaAircraftExactNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CI-22", "CI-22 Cricket", "Cricket", "COIN",
+            "T/A-30", "T/A-30 Compass", "Compass", "Trainer",
+            "SAH-46", "SAH-46 Chicane", "Chicane", "AttackHelo",
+            "FS-12", "FS-12 Revoker", "Revoker", "Fighter1",
+            "FS-20", "FS-20 Vortex", "Vortex", "SmallFighter",
+            "KR-67", "KR-67 Ifrit", "Ifrit", "Multirole1",
+            "A-19", "A-19 Brawler", "Brawler", "CAS1",
+            "VL-49", "VL-49 Tarantula", "Tarantula", "QuadTiltrotor",
+            "EW-25", "EW-25 Medusa", "Medusa", "EW1",
+            "SFB-81", "SFB-81 Darkreach", "Darkreach", "Bomber",
+            "UH-90", "UH-90 Ibis", "Ibis", "UtilityHelo"
+        };
+
         static bool IsVanillaAircraftName(string name)
         {
-            return ContainsAny(name ?? "",
-                "CI-22", "Cricket", "T/A-30", "Compass", "SAH-46", "Chicane",
-                "FS-12", "Revoker", "FS-20", "Vortex", "KR-67", "Ifrit",
-                "A-19", "Brawler", "VL-49", "Tarantula", "EW-25", "Medusa",
-                "SFB-81", "Darkreach", "UH-90", "Ibis",
-                "COIN", "Trainer", "AttackHelo", "Multirole1", "Fighter1",
-                "UtilityHelo", "QuadTiltrotor", "EW1", "Bomber", "SmallFighter", "CAS1");
+            if (string.IsNullOrEmpty(name)) return false;
+            string clean = name.Replace("(Clone)", "").Trim();
+            return VanillaAircraftExactNames.Contains(clean);
         }
 
         static void AircraftAwakePostfix(Aircraft __instance)
